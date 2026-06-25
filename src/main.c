@@ -1,41 +1,20 @@
 /**
- * main.c — Wii Controller via DSU Server (ESP-IDF v5.x / IDF 6.x)
+ * @file main.c
+ * @brief Firmware ESP32 (FreeRTOS / ESP-IDF) que transforma botoes e um IMU
+ *        (MPU-6500) em um controle Wii emulado, expondo os dados ao Dolphin
+ *        via protocolo DSU/cemuhook sobre UDP.
  *
- * ═══════════════════════════════════════════════════════════════════════
- * O QUE MUDOU EM RELAÇÃO À VERSÃO ANTERIOR (BLE HID + air mouse)
- * ═══════════════════════════════════════════════════════════════════════
+ * Tasks do RTOS:
+ *   - btConsumer       : consome a queue de botoes (preenchida por ISR)
+ *                        e mantem g_state.buttons atualizado.
+ *   - imu_task         : le o sensor via I2C, calibra o bias do giroscopio
+ *                        e publica accel/gyro suavizados em g_state.
+ *   - udp_listener_task: implementa o handshake do protocolo DSU e
+ *                        registra o endereco do cliente (Dolphin).
+ *   - udp_sender_task  : envia periodicamente (60 Hz) o snapshot de
+ *                        g_state ao cliente DSU registrado.
  *
- * Toda a pilha BLE HID foi removida. O Dolphin não consome motion data
- * de IMU através de gamepad HID genérico — ele tem um cliente nativo do
- * protocolo DSU (também chamado "cemuhook"), que recebe aceleração em g's
- * e giroscópio em °/s via UDP, já no formato que o "Emulated Wiimote"
- * espera para simular o Wii Remote real.
- *
- * Isso elimina TODA a classe de problemas que estávamos enfrentando:
- *   - Não precisamos mais converter ângulo → posição de joystick HID
- *   - Não precisamos mais adivinhar orientação dos eixos no firmware —
- *     o Dolphin tem uma tela de binding onde você escolhe e inverte
- *     cada eixo (Accel Up/Down/Left/Right/Forward/Backward, Gyro Pitch/
- *     Yaw/Roll) sem precisar recompilar nada.
- *   - Não há mais HID descriptor, sign-extension, nem cursor com drift.
- *
- * Arquitetura de tasks (4 tasks, demonstra tasks+queue+mutex do RTOS):
- *   btConsumer       — consome queue de botões, atualiza g_state.buttons
- *   imu_task         — lê MPU-6500, atualiza accel/gyro em g_state
- *   udp_listener_task— responde handshake do protocolo DSU, registra cliente
- *   udp_sender_task  — envia snapshot de g_state ao cliente registrado, 60Hz
- *
- * IMPORTANTE — antes de compilar:
- *   1. Preencha WIFI_SSID e WIFI_PASS abaixo com as credenciais da sua rede.
- *   2. No main/CMakeLists.txt, adicione aos REQUIRES:
- *        esp_wifi esp_netif esp_event nvs_flash lwip esp_rom driver
- *   3. No Dolphin: Controllers → Wiimote → Alternate Input Sources →
- *      DSU Client → Enable, Server IP = IP impresso no log serial,
- *      Port = 26760. Depois mapeie cada eixo na tela de configuração.
- *
- * Pinagem I²C:
- *   SDA -> GPIO21
- *   SCL -> GPIO22
+ * Sincronizacao: 1 queue (queueBT) + 2 mutexes (stateMutex, clientMutex).
  */
 
 #include <stdio.h>
@@ -54,39 +33,34 @@
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
-
-/* WiFi */
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_mac.h"
-
-/* Sockets UDP (lwIP) */
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include "lwip/netdb.h"
 
 static const char *TAG = "wii_ctrl";
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Configuração do Ponto de Acesso (AP)
-   ═══════════════════════════════════════════════════════════════════════ */
-#define ESP_WIFI_SSID      "Controle_Wii_ESP32"
-#define ESP_WIFI_PASS      "12345678" // Mínimo de 8 caracteres
-#define MAX_STA_CONN       1          // Só permite 1 dispositivo conectado (seu PC)
+/* ── Access Point ─────────────────────────────────────────────────────── */
+
+#define ESP_WIFI_SSID   "Controle_Wii_ESP32"
+#define ESP_WIFI_PASS   "12345678"
+#define MAX_STA_CONN    1
 
 static uint8_t g_mac[6] = {0};
 extern bool g_client_subscribed;
 extern SemaphoreHandle_t clientMutex;
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Pinagem
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── Pinagem I²C ──────────────────────────────────────────────────────── */
 
 #define IMU_SDA_PIN     GPIO_NUM_21
 #define IMU_SCL_PIN     GPIO_NUM_22
 #define IMU_ADDR        0x68
 #define I2C_FREQ_HZ     400000
 #define I2C_TIMEOUT_MS  10
+
+/* ── Botões ───────────────────────────────────────────────────────────── */
 
 #define UP_BTN    GPIO_NUM_13
 #define DOWN_BTN  GPIO_NUM_14
@@ -117,9 +91,7 @@ extern SemaphoreHandle_t clientMutex;
 #define BTN_MAIS  (1U << 9)
 #define BTN_MENOS (1U << 10)
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Registradores MPU-6500
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── Registradores MPU-6500 ───────────────────────────────────────────── */
 
 #define REG_WHO_AM_I        0x75
 #define REG_PWR_MGMT_1      0x6B
@@ -129,69 +101,50 @@ extern SemaphoreHandle_t clientMutex;
 #define REG_ACCEL_CONFIG2   0x1D
 #define REG_ACCEL_XOUT_H    0x3B
 
-#define ACCEL_SCALE     16384.0f   /* ±2g    */
-#define GYRO_SCALE      131.0f     /* ±250°/s */
-
+#define ACCEL_SCALE     16384.0f   /* ±2g      */
+#define GYRO_SCALE      131.0f     /* ±250°/s  */
 #define IMU_TASK_HZ     60
 #define IMU_DT          (1.0f / IMU_TASK_HZ)
+#define SMOOTH_ALPHA    0.2f       /* EMA — 0.0 = sem suavização */
 
-/*
- * Suavização leve (exponential moving average) para reduzir ruído do
- * sensor antes de enviar ao Dolphin. NÃO é filtro de orientação —
- * apenas reduz jitter. SMOOTH_ALPHA mais alto = mais suave, mais lag.
- * 0.0 desativa a suavização (valores crus).
- */
-#define SMOOTH_ALPHA    0.2f
+/* ── Protocolo DSU ────────────────────────────────────────────────────── */
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Protocolo DSU (cemuhook) — referência: github.com/v1993/cemuhook-protocol
-   ═══════════════════════════════════════════════════════════════════════ */
-
-#define DSU_PORT                26760
-#define DSU_MAGIC_SERVER        "DSUS"
-#define DSU_MAGIC_CLIENT        "DSUC"
-#define DSU_PROTOCOL_VERSION    1001
-
-#define DSU_MSG_VERSION         0x100000
-#define DSU_MSG_PORTS_INFO      0x100001
-#define DSU_MSG_PAD_DATA_REQ    0x100002
-
-#define DSU_SEND_HZ             60
+#define DSU_PORT             26760
+#define DSU_MAGIC_SERVER     "DSUS"
+#define DSU_MAGIC_CLIENT     "DSUC"
+#define DSU_PROTOCOL_VERSION 1001
+#define DSU_MSG_VERSION      0x100000
+#define DSU_MSG_PORTS_INFO   0x100001
+#define DSU_MSG_PAD_DATA_REQ 0x100002
+#define DSU_SEND_HZ          60
 
 static uint32_t g_server_id = 0;
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Estado compartilhado do controle
-   ═══════════════════════════════════════════════════════════════════════
-   Botões: mesmo bitmask de sempre.
-   Accel:  em g's (1g ≈ 9.8 m/s²) — formato exigido pelo protocolo DSU.
-   Gyro:   em °/s — idem.
-   Mapeamento gx/gy/gz → Pitch/Yaw/Roll é só uma convenção inicial.
-   Se estiver "errado", NÃO precisa recompilar: no Dolphin, tela de
-   configuração do DSU Client, clique no campo (ex: "Pitch Up"), escolha
-   o eixo correto e marque "Invert" se necessário.
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── Estado compartilhado ─────────────────────────────────────────────── */
 
+/** Estado atual do controle; todo acesso deve ocorrer com stateMutex tomado. */
 typedef struct {
     uint16_t buttons;
-    float accel_x, accel_y, accel_z;
-    float gyro_pitch, gyro_yaw, gyro_roll;
+    float accel_x, accel_y, accel_z;   /* em g (1g ≈ 9.8 m/s²) */
+    float gyro_pitch, gyro_yaw, gyro_roll; /* em °/s */
 } ControllerState;
 
-static ControllerState   g_state     = {0};
-static SemaphoreHandle_t stateMutex  = NULL;
+static ControllerState   g_state    = {0};
+static SemaphoreHandle_t stateMutex = NULL;
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Queue de botões (ISR única, mesmo mecanismo de antes)
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── Queue de botões ──────────────────────────────────────────────────── */
 
+/** Evento bruto de botão, produzido pela ISR e consumido por btConsumer(). */
 typedef struct {
-    uint32_t btn;
-    int      btnState;
+    uint32_t btn;       /* GPIO que disparou a interrupção */
+    int      btnState;  /* nível lógico do pino (0 ou 1)  */
 } Botao;
 
 static QueueHandle_t queueBT = NULL;
 
+/**
+ * @brief Converte o número do GPIO no bit correspondente do bitmask de botões.
+ */
 static uint16_t gpio_to_mask(uint32_t gpio)
 {
     switch (gpio) {
@@ -210,6 +163,11 @@ static uint16_t gpio_to_mask(uint32_t gpio)
     }
 }
 
+/**
+ * @brief ISR compartilhada por todos os botões.
+ *        Lê o nível atual do pino e envia o evento para queueBT.
+ *        Usa apenas APIs *FromISR e cede a CPU se necessário.
+ */
 static void IRAM_ATTR isrButtons(void *btn)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -220,9 +178,11 @@ static void IRAM_ATTR isrButtons(void *btn)
 }
 
 /**
- * btConsumer — única responsabilidade: manter g_state.buttons atualizado.
- * Não sabe nada sobre Wi-Fi/UDP/DSU — quem envia é a udp_sender_task,
- * de forma independente. Essa separação é o que torna o sistema modular.
+ * @brief Mantém g_state.buttons sincronizado com os botões físicos.
+ *        Bloqueia em xQueueReceive até um evento chegar; ao receber,
+ *        toma stateMutex e drena toda a queue antes de liberá-lo,
+ *        garantindo que múltiplos botões simultâneos sejam aplicados
+ *        como uma atualização atômica.
  */
 static void btConsumer(void *parameter)
 {
@@ -242,9 +202,7 @@ static void btConsumer(void *parameter)
     }
 }
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Helpers I²C
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── Helpers I²C ──────────────────────────────────────────────────────── */
 
 static esp_err_t imu_write(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val)
 {
@@ -258,6 +216,10 @@ static esp_err_t imu_read(i2c_master_dev_handle_t dev,
     return i2c_master_transmit_receive(dev, &reg, 1, out, len, I2C_TIMEOUT_MS);
 }
 
+/**
+ * @brief Identifica o sensor via WHO_AM_I, reseta e configura fundo de
+ *        escala (±2g / ±250°/s) e filtro digital (DLPF ~20 Hz).
+ */
 static esp_err_t imu_init(i2c_master_dev_handle_t dev)
 {
     uint8_t who = 0;
@@ -279,16 +241,19 @@ static esp_err_t imu_init(i2c_master_dev_handle_t dev)
     vTaskDelay(pdMS_TO_TICKS(100));
     imu_write(dev, REG_PWR_MGMT_1, 0x01);
     vTaskDelay(pdMS_TO_TICKS(10));
-
-    imu_write(dev, REG_CONFIG,        0x04); /* DLPF ~20Hz */
-    imu_write(dev, REG_GYRO_CONFIG,   0x00); /* ±250°/s    */
-    imu_write(dev, REG_ACCEL_CONFIG,  0x00); /* ±2g        */
-    imu_write(dev, REG_ACCEL_CONFIG2, 0x04); /* DLPF accel */
+    imu_write(dev, REG_CONFIG,        0x04); /* DLPF ~20 Hz  */
+    imu_write(dev, REG_GYRO_CONFIG,   0x00); /* ±250°/s      */
+    imu_write(dev, REG_ACCEL_CONFIG,  0x00); /* ±2g          */
+    imu_write(dev, REG_ACCEL_CONFIG2, 0x04); /* DLPF accel   */
 
     ESP_LOGI(TAG, "IMU: configurado.");
     return ESP_OK;
 }
 
+/**
+ * @brief Lê os 14 bytes de acelerômetro + giroscópio em uma única transação
+ *        I²C e converte cada par de bytes (big-endian) em int16_t.
+ */
 static esp_err_t imu_read_raw(i2c_master_dev_handle_t dev,
                                int16_t accel[3], int16_t gyro[3])
 {
@@ -296,25 +261,26 @@ static esp_err_t imu_read_raw(i2c_master_dev_handle_t dev,
     esp_err_t ret = imu_read(dev, REG_ACCEL_XOUT_H, buf, 14);
     if (ret != ESP_OK) return ret;
 
-    // A mágica anti-bugs: Garantimos que a junção de bits ocorra sem sinal (uint16_t)
-    // e só depois forçamos o C a interpretar os bits esquerdos como Negativo (int16_t)
-    accel[0] = (int16_t)( ((uint16_t)buf[0]  << 8) | buf[1] );
-    accel[1] = (int16_t)( ((uint16_t)buf[2]  << 8) | buf[3] );
-    accel[2] = (int16_t)( ((uint16_t)buf[4]  << 8) | buf[5] );
-    
-    gyro[0]  = (int16_t)( ((uint16_t)buf[8]  << 8) | buf[9] );
-    gyro[1]  = (int16_t)( ((uint16_t)buf[10] << 8) | buf[11] );
-    gyro[2]  = (int16_t)( ((uint16_t)buf[12] << 8) | buf[13] );
+    accel[0] = (int16_t)(((uint16_t)buf[0]  << 8) | buf[1]);
+    accel[1] = (int16_t)(((uint16_t)buf[2]  << 8) | buf[3]);
+    accel[2] = (int16_t)(((uint16_t)buf[4]  << 8) | buf[5]);
+    gyro[0]  = (int16_t)(((uint16_t)buf[8]  << 8) | buf[9]);
+    gyro[1]  = (int16_t)(((uint16_t)buf[10] << 8) | buf[11]);
+    gyro[2]  = (int16_t)(((uint16_t)buf[12] << 8) | buf[13]);
 
     return ESP_OK;
 }
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Task IMU — lê o sensor e publica accel/gyro físicos em g_state.
-   Sem fusão de sensores, sem ângulo acumulado, sem cursor: o Dolphin
-   faz a integração e calibração internamente para o motion do Wiimote.
-   ═══════════════════════════════════════════════════════════════════════ */
-
+/**
+ * @brief Inicializa I²C e MPU-6500, calibra o bias do giroscópio em repouso
+ *        e, a 60 Hz, lê/converte/suaviza os dados do sensor e os publica
+ *        em g_state protegido por stateMutex.
+ *
+ * Mapeamento físico (módulo: X=direita, Y=frente, Z=cima):
+ *   Pitch (cima/baixo)  → rotação em torno de X → gx
+ *   Yaw   (esq/dir)     → rotação em torno de Z → gz (sinal negativo)
+ *   Roll  (torção)      → rotação em torno de Y → gy
+ */
 static void imu_task(void *pvParameters)
 {
     i2c_master_bus_config_t bus_cfg = {
@@ -349,8 +315,8 @@ static void imu_task(void *pvParameters)
         vTaskDelete(NULL);
     }
 
-    /* Calibração: bias do giroscópio em repouso (reduz drift residual
-     * antes mesmo de chegar ao Dolphin, que também calibra por conta própria). */
+    /* Calibração: coleta 100 amostras em repouso para estimar o bias
+     * do giroscópio e subtraí-lo de todas as leituras subsequentes. */
     ESP_LOGI(TAG, "IMU: Calibrando giroscópio — mantenha o controle PARADO.");
     float sum_gx = 0, sum_gy = 0, sum_gz = 0;
     int   valid  = 0;
@@ -370,7 +336,7 @@ static void imu_task(void *pvParameters)
     ESP_LOGI(TAG, "IMU: bias gx=%.3f gy=%.3f gz=%.3f °/s", bias_gx, bias_gy, bias_gz);
     ESP_LOGI(TAG, "IMU: Calibração concluída. Pronto.");
 
-    float s_ax = 0, s_ay = 0, s_az = 1.0f; /* az inicia em 1g (repouso) */
+    float s_ax = 0, s_ay = 0, s_az = 1.0f;
     float s_gx = 0, s_gy = 0, s_gz = 0;
 
     TickType_t last_wake = xTaskGetTickCount();
@@ -392,14 +358,12 @@ static void imu_task(void *pvParameters)
         float gy = (gyro[1] / GYRO_SCALE) - bias_gy;
         float gz = (gyro[2] / GYRO_SCALE) - bias_gz;
 
-        // --- ZONA MORTA (DEADZONE) ADICIONADA AQUI ---
-        // Ignora ruídos estáticos abaixo de 0.3 graus por segundo
+        /* Zona morta: ignora ruído abaixo de 0.3°/s */
         if (fabs(gx) < 0.3f) gx = 0.0f;
         if (fabs(gy) < 0.3f) gy = 0.0f;
         if (fabs(gz) < 0.3f) gz = 0.0f;
-        // ---------------------------------------------
 
-        /* Suavização leve (EMA) — reduz jitter sem afetar orientação */
+        /* Suavização EMA — reduz jitter sem afetar orientação */
         s_ax = SMOOTH_ALPHA * s_ax + (1.0f - SMOOTH_ALPHA) * ax;
         s_ay = SMOOTH_ALPHA * s_ay + (1.0f - SMOOTH_ALPHA) * ay;
         s_az = SMOOTH_ALPHA * s_az + (1.0f - SMOOTH_ALPHA) * az;
@@ -411,14 +375,6 @@ static void imu_task(void *pvParameters)
         g_state.accel_x    = s_ax;
         g_state.accel_y    = -s_az;
         g_state.accel_z    = -s_ay;
-        /*
-         * Mapeamento físico (módulo: X=direita, Y=frente, Z=cima):
-         *   apontar p/ cima/baixo  → rotação em torno de X → PITCH → gx
-         *   apontar p/ esq/dir     → rotação em torno de Z → YAW   → gz
-         *   torcer o pulso (roll)  → rotação em torno de Y → ROLL  → gy
-         * (yaw e roll estavam trocados na versão anterior — isso
-         *  causava o comportamento cruzado/imprevisível do cursor)
-         */
         g_state.gyro_pitch = s_gx;
         g_state.gyro_yaw   = -s_gz;
         g_state.gyro_roll  = s_gy;
@@ -426,31 +382,32 @@ static void imu_task(void *pvParameters)
     }
 }
 
-/* ═══════════════════════════════════════════════════════════════════════
-   WiFi STA
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── Wi-Fi Access Point ───────────────────────────────────────────────── */
 
+/**
+ * @brief Handler de eventos Wi-Fi: loga conexão/desconexão do PC e cancela
+ *        a inscrição DSU quando o cliente desconecta.
+ */
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
-                                    int32_t event_id, void* event_data)
+                                int32_t event_id, void* event_data)
 {
     if (event_id == WIFI_EVENT_AP_STACONNECTED) {
-        wifi_event_ap_staconnected_t* event = (wifi_event_ap_staconnected_t*) event_data;
-        ESP_LOGI(TAG, "Computador conectado! MAC: "
-                 "%02x:%02x:%02x:%02x:%02x:%02x join, AID=%d",
+        wifi_event_ap_staconnected_t* event = (wifi_event_ap_staconnected_t*)event_data;
+        ESP_LOGI(TAG, "Computador conectado! MAC: %02x:%02x:%02x:%02x:%02x:%02x, AID=%d",
                  MAC2STR(event->mac), event->aid);
     } else if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
-        wifi_event_ap_stadisconnected_t* event = (wifi_event_ap_stadisconnected_t*) event_data;
-        ESP_LOGI(TAG, "Computador desconectado! MAC: "
-                 "%02x:%02x:%02x:%02x:%02x:%02x leave, AID=%d",
+        wifi_event_ap_stadisconnected_t* event = (wifi_event_ap_stadisconnected_t*)event_data;
+        ESP_LOGI(TAG, "Computador desconectado! MAC: %02x:%02x:%02x:%02x:%02x:%02x, AID=%d",
                  MAC2STR(event->mac), event->aid);
-        
-        // Se o PC desconectar do Wi-Fi, cortamos o envio de pacotes DSU
         xSemaphoreTake(clientMutex, portMAX_DELAY);
         g_client_subscribed = false;
         xSemaphoreGive(clientMutex);
     }
 }
 
+/**
+ * @brief Inicializa o Wi-Fi em modo Access Point.
+ */
 static void wifi_init_ap(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
@@ -458,75 +415,52 @@ static void wifi_init_ap(void)
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
-                                                        ESP_EVENT_ANY_ID,
-                                                        &wifi_event_handler,
-                                                        NULL,
-                                                        NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                         &wifi_event_handler, NULL, NULL));
 
     wifi_config_t wifi_config = {
         .ap = {
-            .ssid = ESP_WIFI_SSID,
-            .ssid_len = strlen(ESP_WIFI_SSID),
-            .channel = 1, // Canal Wi-Fi 1
-            .password = ESP_WIFI_PASS,
+            .ssid           = ESP_WIFI_SSID,
+            .ssid_len       = strlen(ESP_WIFI_SSID),
+            .channel        = 1,
+            .password       = ESP_WIFI_PASS,
             .max_connection = MAX_STA_CONN,
-            .authmode = WIFI_AUTH_WPA2_PSK
+            .authmode       = WIFI_AUTH_WPA2_PSK
         },
     };
-    
-    // Se a senha for vazia, deixa a rede aberta
-    if (strlen(ESP_WIFI_PASS) == 0) {
+    if (strlen(ESP_WIFI_PASS) == 0)
         wifi_config.ap.authmode = WIFI_AUTH_OPEN;
-    }
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    // Pega o MAC nativo para usarmos nos pacotes DSU
     esp_wifi_get_mac(WIFI_IF_AP, g_mac);
-
-    ESP_LOGI(TAG, "Wi-Fi AP iniciado. SSID: %s | Senha: %s", ESP_WIFI_SSID, ESP_WIFI_PASS);
-    ESP_LOGI(TAG, "O IP padrão do ESP32 agora é: 192.168.4.1");
+    ESP_LOGI(TAG, "Wi-Fi AP iniciado. SSID: %s | IP: 192.168.4.1", ESP_WIFI_SSID);
 }
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Protocolo DSU — construção de pacotes
-   ═══════════════════════════════════════════════════════════════════════
-   Layout do header (16 bytes) + tipo de evento (4 bytes) + payload:
-     0  : magic "DSUS" (4 bytes)
-     4  : versão do protocolo, uint16 LE (1001)
-     6  : tamanho do que vem depois do header, uint16 LE
-     8  : CRC32 do pacote inteiro (calculado com este campo zerado)
-     12 : ID do servidor, uint32 LE
-     16 : tipo de evento, uint32 LE
-     20 : payload (varia por tipo de mensagem)
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── Protocolo DSU — montagem de pacotes ─────────────────────────────── */
 
+/**
+ * @brief Preenche o header DSU (magic, versão, tamanho, CRC32, server ID)
+ *        e calcula o CRC32 sobre o pacote completo.
+ */
 static void dsu_finalize_packet(uint8_t *buf, uint16_t total_len, uint32_t event_type)
 {
     memcpy(buf, DSU_MAGIC_SERVER, 4);
-
     uint16_t version = DSU_PROTOCOL_VERSION;
     memcpy(buf + 4, &version, 2);
-
-    uint16_t length = total_len - 16;   /* tudo após os 16 bytes de header */
+    uint16_t length = total_len - 16;
     memcpy(buf + 6, &length, 2);
-
     uint32_t zero = 0;
-    memcpy(buf + 8, &zero, 4);          /* zera CRC antes de calcular */
-
+    memcpy(buf + 8, &zero, 4);
     memcpy(buf + 12, &g_server_id, 4);
     memcpy(buf + 16, &event_type, 4);
-
     uint32_t crc = esp_rom_crc32_le(0, buf, total_len);
-    //uint32_t crc = ~esp_rom_crc32_le(~0, buf, total_len);
-    memcpy(buf + 8, &crc, 4);           /* escreve o CRC calculado */
+    memcpy(buf + 8, &crc, 4);
 }
 
-/* Resposta de versão do protocolo — payload de 2 bytes */
+/** @brief Monta a resposta de versão do protocolo DSU (payload de 2 bytes). */
 static int build_version_packet(uint8_t *buf)
 {
     uint16_t version = DSU_PROTOCOL_VERSION;
@@ -536,57 +470,40 @@ static int build_version_packet(uint8_t *buf)
     return total;
 }
 
-/* Resposta de informação de controladores — payload de 12 bytes.
- * Simplificação: sempre reporta o slot 0 como conectado, independente
- * de quais slots o cliente pediu (projeto tem um único controle). */
+/** @brief Monta a resposta de informação de controladores (payload de 12 bytes). */
 static int build_ports_info_packet(uint8_t *buf)
 {
     uint8_t *p = buf + 20;
-    p[0] = 0;                        /* slot 0                          */
-    p[1] = 2;                        /* slot state: conectado           */
-    p[2] = 2;                        /* device model: full gyro          */
-    p[3] = 0;                        /* connection type: n/a (é WiFi)   */
-    memcpy(p + 4, g_mac, 6);         /* MAC real do ESP32                */
-    p[10] = 0;                       /* battery: n/a                     */
-    p[11] = 0;                       /* byte zero exigido pelo protocolo */
-
+    p[0] = 0; p[1] = 2; p[2] = 2; p[3] = 0;
+    memcpy(p + 4, g_mac, 6);
+    p[10] = 0; p[11] = 0;
     int total = 20 + 12;
     dsu_finalize_packet(buf, total, DSU_MSG_PORTS_INFO);
     return total;
 }
 
-/* Resposta de dados do controlador — payload de 80 bytes (total 100). */
+/**
+ * @brief Monta o pacote de dados do controlador (botões + motion),
+ *        payload de 80 bytes, no formato exigido pelo protocolo DSU.
+ */
 static int build_data_packet(uint8_t *buf, const ControllerState *s, uint32_t packet_number)
 {
     uint8_t *p = buf + 20;
     memset(p, 0, 80);
 
-    /* Bloco compartilhado (11 bytes) */
-    p[0] = 0;                        /* slot 0                  */
-    p[1] = 2;                        /* conectado                */
-    p[2] = 2;                        /* full gyro                 */
-    p[3] = 0;                        /* connection n/a             */
+    p[0] = 0; p[1] = 2; p[2] = 2; p[3] = 0;
     memcpy(p + 4, g_mac, 6);
-    p[10] = 0;                       /* battery n/a */
-
-    /* Específico de "dados do controlador" */
-    p[11] = 1;                       /* isConnected = true */
+    p[10] = 0; p[11] = 1;
     memcpy(p + 12, &packet_number, 4);
 
-    uint8_t buttons1 = (uint8_t)(s->buttons & 0xFF);
-    uint8_t buttons2 = (uint8_t)((s->buttons >> 8) & 0xFF);
-    p[16] = buttons1;
-    p[17] = buttons2;
-    p[18] = (s->buttons & BTN_HOME) ? 0xFF : 0x00;  /* botão Home/PS analógico */
-    p[19] = 0;                        /* touch button — não usado */
+    p[16] = (uint8_t)(s->buttons & 0xFF);
+    p[17] = (uint8_t)((s->buttons >> 8) & 0xFF);
+    p[18] = (s->buttons & BTN_HOME) ? 0xFF : 0x00;
+    p[19] = 0;
 
-    /* Sticks analógicos — não usados neste controle, ficam no centro */
-    p[20] = 128; p[21] = 128;  /* left stick X,Y  */
-    p[22] = 128; p[23] = 128;  /* right stick X,Y */
+    p[20] = 128; p[21] = 128;
+    p[22] = 128; p[23] = 128;
 
-    /* D-pad e botões de face em formato analógico — espelham o bitmask,
-     * dando flexibilidade extra de binding no Dolphin caso o usuário
-     * prefira mapear pelos canais analógicos em vez dos bits digitais. */
     p[24] = (s->buttons & BTN_LEFT)  ? 0xFF : 0x00;
     p[25] = (s->buttons & BTN_DOWN)  ? 0xFF : 0x00;
     p[26] = (s->buttons & BTN_RIGHT) ? 0xFF : 0x00;
@@ -595,30 +512,23 @@ static int build_data_packet(uint8_t *buf, const ControllerState *s, uint32_t pa
     p[29] = (s->buttons & BTN_B)     ? 0xFF : 0x00;
     p[30] = (s->buttons & BTN_A)     ? 0xFF : 0x00;
     p[31] = (s->buttons & BTN_DOIS)  ? 0xFF : 0x00;
-    /* p[32..35]: gatilhos analógicos — não usados, ficam 0 */
 
-    /* p[36..47]: dados de touch (2 pontos) — não usados, ficam 0 */
-
-    /* Timestamp do motion, em microssegundos */
     uint64_t timestamp = (uint64_t)esp_timer_get_time();
     memcpy(p + 48, &timestamp, 8);
 
-    /* Acelerômetro (g's) e giroscópio (°/s) */
-    memcpy(p + 56, &s->accel_x,   4);
-    memcpy(p + 60, &s->accel_y,   4);
-    memcpy(p + 64, &s->accel_z,   4);
-    memcpy(p + 68, &s->gyro_pitch,4);
-    memcpy(p + 72, &s->gyro_yaw,  4);
-    memcpy(p + 76, &s->gyro_roll, 4);
+    memcpy(p + 56, &s->accel_x,    4);
+    memcpy(p + 60, &s->accel_y,    4);
+    memcpy(p + 64, &s->accel_z,    4);
+    memcpy(p + 68, &s->gyro_pitch, 4);
+    memcpy(p + 72, &s->gyro_yaw,   4);
+    memcpy(p + 76, &s->gyro_roll,  4);
 
     int total = 20 + 80;
     dsu_finalize_packet(buf, total, DSU_MSG_PAD_DATA_REQ);
     return total;
 }
 
-/* ═══════════════════════════════════════════════════════════════════════
-   Tasks do servidor UDP
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── Tasks do servidor UDP ────────────────────────────────────────────── */
 
 static int               g_sock             = -1;
 static struct sockaddr_in g_client_addr;
@@ -626,10 +536,10 @@ bool               g_client_subscribed = false;
 SemaphoreHandle_t  clientMutex         = NULL;
 
 /**
- * udp_listener_task — responde ao handshake do protocolo DSU.
- * Quando o Dolphin pede "dados do controlador" (DSU_MSG_PAD_DATA_REQ),
- * registramos o endereço dele; a partir daí a udp_sender_task assume
- * o envio periódico, sem essa task precisar saber dos dados de sensor.
+ * @brief Cria o socket UDP, faz bind na porta DSU e responde ao handshake
+ *        do protocolo. Ao receber DSU_MSG_PAD_DATA_REQ, registra o endereço
+ *        do cliente (Dolphin) em g_client_addr via clientMutex, habilitando
+ *        o envio periódico pela udp_sender_task.
  */
 static void udp_listener_task(void *arg)
 {
@@ -643,13 +553,11 @@ static void udp_listener_task(void *arg)
         ESP_LOGE(TAG, "Falha ao criar socket UDP.");
         vTaskDelete(NULL);
     }
-
     if (bind(g_sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
         ESP_LOGE(TAG, "Falha ao fazer bind na porta %d.", DSU_PORT);
         close(g_sock);
         vTaskDelete(NULL);
     }
-
     ESP_LOGI(TAG, "Servidor DSU escutando na porta %d.", DSU_PORT);
 
     uint8_t rx_buf[64];
@@ -658,11 +566,10 @@ static void udp_listener_task(void *arg)
     for (;;) {
         struct sockaddr_in from_addr;
         socklen_t from_len = sizeof(from_addr);
-
         int len = recvfrom(g_sock, rx_buf, sizeof(rx_buf), 0,
                             (struct sockaddr *)&from_addr, &from_len);
-        if (len < 20) continue;                              /* pacote curto demais */
-        if (memcmp(rx_buf, DSU_MAGIC_CLIENT, 4) != 0) continue; /* magic inválido     */
+        if (len < 20) continue;
+        if (memcmp(rx_buf, DSU_MAGIC_CLIENT, 4) != 0) continue;
 
         uint32_t event_type;
         memcpy(&event_type, rx_buf + 16, 4);
@@ -670,36 +577,32 @@ static void udp_listener_task(void *arg)
         switch (event_type) {
             case DSU_MSG_VERSION: {
                 int total = build_version_packet(tx_buf);
-                sendto(g_sock, tx_buf, total, 0,
-                       (struct sockaddr *)&from_addr, from_len);
+                sendto(g_sock, tx_buf, total, 0, (struct sockaddr *)&from_addr, from_len);
                 break;
             }
             case DSU_MSG_PORTS_INFO: {
                 int total = build_ports_info_packet(tx_buf);
-                sendto(g_sock, tx_buf, total, 0,
-                       (struct sockaddr *)&from_addr, from_len);
+                sendto(g_sock, tx_buf, total, 0, (struct sockaddr *)&from_addr, from_len);
                 break;
             }
             case DSU_MSG_PAD_DATA_REQ: {
                 xSemaphoreTake(clientMutex, portMAX_DELAY);
-                g_client_addr        = from_addr;
-                g_client_subscribed  = true;
+                g_client_addr       = from_addr;
+                g_client_subscribed = true;
                 xSemaphoreGive(clientMutex);
                 ESP_LOGI(TAG, "Cliente DSU inscrito: %s:%d",
                          inet_ntoa(from_addr.sin_addr), ntohs(from_addr.sin_port));
                 break;
             }
-            default:
-                break;
+            default: break;
         }
     }
 }
 
 /**
- * udp_sender_task — transmite o snapshot atual de g_state ao cliente
- * registrado, a DSU_SEND_HZ. Não depende de receber requisição nova
- * a cada envio — o Dolphin só precisa pedir uma vez (PAD_DATA_REQ) e
- * a partir daí o stream é contínuo, como o protocolo especifica.
+ * @brief Envia periodicamente (60 Hz) um snapshot de g_state ao cliente DSU
+ *        registrado. Usa xTaskDelayUntil para periodicidade absoluta e copia
+ *        g_state via stateMutex para minimizar o tempo de posse do lock.
  */
 static void udp_sender_task(void *arg)
 {
@@ -727,15 +630,16 @@ static void udp_sender_task(void *arg)
         xSemaphoreGive(stateMutex);
 
         int total = build_data_packet(tx_buf, &snapshot, packet_number++);
-        sendto(g_sock, tx_buf, total, 0,
-               (struct sockaddr *)&addr, sizeof(addr));
+        sendto(g_sock, tx_buf, total, 0, (struct sockaddr *)&addr, sizeof(addr));
     }
 }
 
-/* ═══════════════════════════════════════════════════════════════════════
-   app_main
-   ═══════════════════════════════════════════════════════════════════════ */
+/* ── app_main ─────────────────────────────────────────────────────────── */
 
+/**
+ * @brief Ponto de entrada do firmware: inicializa NVS, Wi-Fi AP, mutexes,
+ *        queue de botões, GPIOs/ISRs e cria as 4 tasks do RTOS.
+ */
 void app_main(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -744,7 +648,6 @@ void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
-
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     stateMutex  = xSemaphoreCreateMutex();
@@ -758,7 +661,6 @@ void app_main(void)
 
     wifi_init_ap();
 
-    /* GPIOs de botão */
     gpio_config_t gpioConf = {
         .pin_bit_mask = BOTOES_PIN_MASK,
         .mode         = GPIO_MODE_INPUT,
@@ -781,10 +683,10 @@ void app_main(void)
     gpio_isr_handler_add(MAIS_BTN,  isrButtons, (void *)MAIS_BTN);
     gpio_isr_handler_add(MENOS_BTN, isrButtons, (void *)MENOS_BTN);
 
-    xTaskCreate(btConsumer,       "bt_consumer",  4096, NULL, 10, NULL);
-    xTaskCreate(imu_task,         "imu_task",     4096, NULL,  5, NULL);
-    xTaskCreate(udp_listener_task,"udp_listener", 4096, NULL,  6, NULL);
-    xTaskCreate(udp_sender_task,  "udp_sender",   4096, NULL,  6, NULL);
+    xTaskCreate(btConsumer,        "bt_consumer",  4096, NULL, 10, NULL);
+    xTaskCreate(imu_task,          "imu_task",     4096, NULL,  5, NULL);
+    xTaskCreate(udp_listener_task, "udp_listener", 4096, NULL,  6, NULL);
+    xTaskCreate(udp_sender_task,   "udp_sender",   4096, NULL,  6, NULL);
 
     ESP_LOGI(TAG, "Sistema iniciado.");
 }
