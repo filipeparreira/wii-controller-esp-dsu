@@ -3,3 +3,28 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+# Ignore object files
+*.o
+*.obj
+
+# Ignore executable files
+*.exe
+*.elf
+
+# Ignore IDE files
+.vscode/
+.idea/
+
+# Ignore OS files
+.DS_Store
+Thumbs.db
+
+!/lab3-RTOS/src/
+!/lab3-RTOS/include/
+
+# 3. Se houver arquivos específicos na raiz (como o README ou o próprio .gitignore)
+!.gitignore
+!README.md
+!platformio.ini
+!*.drawio
+!*.png
