@@ -221,7 +221,7 @@ Projeto desenvolvido para a disciplina de **Sistemas Embarcados**, no curso de E
 
 ## Licença
 
-Este projeto é distribuído sob a licença **MIT** — veja o arquivo `LICENSE` para mais detalhes. Caso ainda não tenha adicionado um arquivo de licença ao repositório, você pode gerar um rapidamente em [choosealicense.com](https://choosealicense.com/licenses/mit/).
+Este projeto é distribuído sob a licença **MIT** — veja o arquivo `LICENSE` para mais detalhes.
 
 ## Referências
 
