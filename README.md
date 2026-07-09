@@ -122,6 +122,22 @@ Sincronização entre tasks:
 
 Todos os botões usam pull‑up interno (`GPIO_PULLUP_ENABLE`) e interrupção em qualquer borda (`GPIO_INTR_ANYEDGE`) — ou seja, são **ativos em nível baixo** (conectar o pino ao GND ao pressionar).
 
+---
+
+## Design do Hardware (PCB)
+
+Abaixo estão os detalhes do esquemático e as visualizações em 3D da placa de circuito impresso desenvolvida no KiCad para este projeto.
+
+### Esquemático
+![Esquemático do Controle Wii](hardware/docs/pcb.png)
+
+### Visualização 3D
+![PCB 3D - Vista Frontal](hardware/docs/pcb3dfrente.png)
+
+![PCB 3D - Vista Traseira](hardware/docs/pcb3dtras.png)
+
+---
+
 ## Software necessário
 
 - **ESP‑IDF v5.x ou v6.x** ([guia de instalação oficial](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/index.html))
